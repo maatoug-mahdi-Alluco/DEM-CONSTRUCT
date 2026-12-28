@@ -1,166 +1,161 @@
-import os
-os.environ['QT_API'] = 'pyside6'
-import sys, re, sqlite3, math, unicodedata
 from pathlib import Path
-from PySide6.QtWidgets import *
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QPixmap
-import pyvista as pv
-from pyvistaqt import QtInteractor
+import re, unicodedata, io
+import pandas as pd
+import plotly.graph_objects as go
 from openpyxl import load_workbook
 from rapidfuzz import fuzz
+import streamlit as st
 
-BASE = Path.home() / 'DEM_Warehouse'
-BASE.mkdir(exist_ok=True)
-
+ROOT = Path(__file__).resolve().parent
+COLS = ['Adresse','Référence','Description','Couleur','Quantité','Famille','Statut']
+COLORS = {'Joints':'#367d89','Cadron':'#bd9564','Profilés aluminium':'#8195a9'}
 def norm(s):
-    return re.sub('[^A-Z0-9]', '', unicodedata.normalize('NFKD', str(s or '')).upper())
-
-def locations():
-    result = {}
+    return re.sub('[^A-Z0-9]','',unicodedata.normalize('NFKD',str(s or '')).encode('ascii','ignore').decode().upper())
+def geometry():
+    d={}
     for i in range(1,8):
         for n in range(1,5):
-            for p in ('AG','AD','RG','RD'):
-                result[f'A{i}-N{n:02}-{p}'] = ((i*2.6+(-.48 if p.endswith('G') else .48), -.42 if p.startswith('A') else .42, n*.65), (.88,.75,.47))
+            for side in ['AG','AD','RG','RD']:
+                d[f'A{i}-N{n:02d}-{side}']=(f'A{i}', 'Joints' if i<=3 else 'Cadron', 12+(1.05 if side.endswith('D') else 0), (i-1)*2.1+(0.7 if side.startswith('R') else 0), n*.65, 1,.65,.38)
     for i in range(1,4):
-        for t in range(1,6):
+        for b in range(1,6):
             for n in range(1,7):
-                for p in ('G','D'):
-                    result[f'B{i}-T{t:02}-N{n:02}-{p}'] = (((t-1)*3.5, 5+(i-1)*3+(-.5 if p=='G' else .5), n*.55), (3.2,.85,.36))
-    return result
+                for side in ['G','D']:
+                    d[f'B{i}.{b}-N{n:02d}-{side}']=(f'B{i}', 'Profilés aluminium', (i-1)*3.4+(1 if side=='D' else 0), (b-1)*3, n*.55,.85,2.7,.25)
+    return d
+G=geometry()
+def blank():
+    return pd.DataFrame([[a,'','','',None,g[1],'À renseigner'] for a,g in G.items()],columns=COLS)
+def read_stock(source):
+    w=load_workbook(source,read_only=True,data_only=True); records=[]; errors=[]
+    try:
+        sheets=[s for s in w if norm(s.title)!='GUIDE']
+        for s in sheets:
+            header=None
+            for num,row in enumerate(s.values,1):
+                if header is None:
+                    h={norm(v):i for i,v in enumerate(row) if v is not None}
+                    if any(k in h for k in ['ADRESSE','EMPLACEMENT','LOCATION']) and any(k in h for k in ['REF','REFERENCE']): header=h
+                    continue
+                def get(*keys):
+                    return next((row[header[k]] for k in keys if k in header and header[k]<len(row)),None)
+                a=str(get('ADRESSE','EMPLACEMENT','LOCATION') or '').strip().upper()
+                a=re.sub(r'^(B[123])-T0?([1-5])-',r'\1.\2-',a)
+                ref=str(get('REF','REFERENCE') or '').strip()
+                if not a and not ref: continue
+                if a not in G: errors.append(f'{s.title}, ligne {num}: adresse inconnue {a}'); continue
+                q=get('QTE','QUANTITE','QUANTITY')
+                if q not in (None,''):
+                    try:
+                        q=float(str(q).replace(',','.'))
+                        if not (0<=q<float('inf')): raise ValueError()
+                    except (ValueError,TypeError): errors.append(f'{s.title}, ligne {num}: quantité invalide'); continue
+                else: q=None
+                status=str(get('STATUTEMPLACEMENT','STATUT') or '')
+                if norm(ref)=='VIDE': ref=''; status='VIDE'
+                records.append([a,ref,str(get('DESCRIPTION','DESIGNATION') or ''),str(get('COLOR','COULEUR') or ''),q,G[a][1], 'Renseigné' if ref else status or 'À renseigner'])
+    finally: w.close()
+    if errors: raise ValueError('\n'.join(errors[:20]))
+    if not records: raise ValueError('Aucune ligne avec adresse reconnue.')
+    df=pd.DataFrame(records,columns=COLS)
+    return pd.concat([df,blank()[~blank().Adresse.isin(df.Adresse)]],ignore_index=True)
+def suggestions(df,q):
+    q=norm(q); refs=sorted(set(df['Référence'])-{''})
+    if not q: return []
+    scores=[]
+    for r in refs:
+        k=norm(r); score=100 if q==k else 95 if q in k else fuzz.ratio(q,k) if len(q)>=3 else 0
+        if score>=65: scores.append((score,r))
+    return [r for _,r in sorted(scores,key=lambda t:(-t[0],t[1]))[:25]]
+def mesh(fig,boxes,color,name,opacity=1):
+    x=[];y=[];z=[];ii=[];jj=[];kk=[]
+    faces=[(0,1,2),(0,2,3),(4,6,5),(4,7,6),(0,4,5),(0,5,1),(1,5,6),(1,6,2),(2,6,7),(2,7,3),(3,7,4),(3,4,0)]
+    for a,b,c,w,h,t in boxes:
+        o=len(x)
+        for dx,dy,dz in [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]: x.append(a+dx*w/2);y.append(b+dy*h/2);z.append(c+dz*t/2)
+        for i,j,k in faces: ii.append(o+i);jj.append(o+j);kk.append(o+k)
+    if x: fig.add_trace(go.Mesh3d(x=x,y=y,z=z,i=ii,j=jj,k=kk,color=color,opacity=opacity,name=name,hoverinfo='skip',flatshading=True,lighting=dict(ambient=.65,diffuse=.8,specular=.25)))
+def scene(selected,df):
+    fig=go.Figure(); frames=[]; shelves=[]; groups={k:[] for k in COLORS}; lit=[]
+    occupied=set(df.loc[df['Référence']!='','Adresse'])
+    for a,(r,f,x,y,z,w,h,t) in G.items():
+        shelves.append((x,y,z-.23,w,h,.07))
+        if a in occupied: groups[f].append((x,y,z,w*.83,h*.83,t*.7))
+        if a in selected: lit.append((x,y,z,w,h,t))
+    for r in sorted({g[0] for g in G.values()}):
+        v=[g for g in G.values() if g[0]==r]; xs=[g[2] for g in v];ys=[g[3] for g in v]; height=max(g[4] for g in v)+.35
+        for x in (min(xs)-.48,max(xs)+.48):
+            for y in (min(ys)-.35,max(ys)+.35): frames.append((x,y,height/2,.09,.09,height))
+        fig.add_trace(go.Scatter3d(x=[sum(xs)/len(xs)],y=[min(ys)],z=[height+.2],mode='text',text=[r],textfont=dict(size=13,color='#18313c'),showlegend=False,hoverinfo='skip'))
+    mesh(fig,[(7,6.5,-.12,17,17,.2)],'#d4dadd','Sol');mesh(fig,shelves,'#a4adb3','Tablettes');mesh(fig,frames,'#386780','Structures')
+    for f,b in groups.items(): mesh(fig,b,COLORS[f],f)
+    mesh(fig,lit,'#00ed91','Localisé',.85)
+    if selected:
+        v=[(a,G[a]) for a in selected];fig.add_trace(go.Scatter3d(x=[g[2] for a,g in v],y=[g[3] for a,g in v],z=[g[4]+.3 for a,g in v],text=[a for a,g in v],mode='text',textfont=dict(color='#006a43',size=12),showlegend=False))
+    fig.update_layout(height=650,margin=dict(l=0,r=0,t=0,b=0),showlegend=False,scene=dict(xaxis=dict(visible=False),yaxis=dict(visible=False),zaxis=dict(visible=False),aspectmode='data',camera=dict(eye=dict(x=1.5,y=-1.8,z=1.2))),paper_bgcolor='#f2f5f5')
+    return fig
+def plan(selected):
+    fig=go.Figure()
+    for r in sorted({g[0] for g in G.values()}):
+        v=[g for g in G.values() if g[0]==r]; xs=[g[2] for g in v];ys=[g[3] for g in v]
+        if r.startswith('B'):
+            blocks=[(min(xs)-.5,max(xs)+.5,(b-1)*3-1.35,(b-1)*3+1.35,f'{r}.{b}') for b in range(1,6)]
+        else: blocks=[(min(xs)-.5,max(xs)+.5,min(ys)-.35,max(ys)+.35,r)]
+        for x0,x1,y0,y1,label in blocks:
+            hit=any(a.startswith(label+'-') for a in selected)
+            fig.add_shape(type='rect',x0=x0,x1=x1,y0=y0,y1=y1,fillcolor='#16d995' if hit else COLORS[v[0][1]],line_color='#ffffff')
+            fig.add_annotation(x=(x0+x1)/2,y=(y0+y1)/2,text=label,showarrow=False,font=dict(color='white'))
+    fig.update_layout(height=650,margin=dict(l=5,r=5,t=5,b=5),xaxis=dict(visible=False,range=[-2,16]),yaxis=dict(visible=False,range=[-2,15],scaleanchor='x'),paper_bgcolor='#f2f5f5',plot_bgcolor='#f2f5f5');return fig
 
-LOC = locations()
-STYLE = '''QWidget {background:#111820;color:#e6edf5;font-family:Segoe UI;font-size:13px;} QPushButton {background:#26394b;border:1px solid #40566b;border-radius:6px;padding:9px;} QPushButton:hover {background:#38546d;} QLineEdit,QListWidget,QTableWidget {background:#1b2835;border:1px solid #40566b;border-radius:6px;padding:8px;} QHeaderView::section {background:#26394b;padding:8px;border:0;} QFrame#panel {background:#1b2530;border:1px solid #34485a;border-radius:8px;}'''
-
-class Warehouse(QMainWindow):
-    def __init__(self):
-        super().__init__()
-        self.db=sqlite3.connect(BASE/'stock.db')
-        self.db.execute('CREATE TABLE IF NOT EXISTS stock (reference TEXT, description TEXT, color TEXT, quantity REAL, location TEXT, PRIMARY KEY(reference,location))')
-        self.db.commit()
-        self.active=None; self.selected=set(); self.actors={}; self.cells={}
-        self.setWindowTitle('DEM CONSTRUCT / ALLUCO | Warehouse Studio')
-        self.resize(1450,850)
-        root=QWidget(); self.setCentralWidget(root); layout=QVBoxLayout(root)
-        head=QHBoxLayout(); layout.addLayout(head)
-        brand=QLabel('DEM CONSTRUCT  /  ALLUCO'); brand.setStyleSheet('font-size:23px;font-weight:800;')
-        logo=Path(__file__).with_name('logo.png')
-        if logo.exists(): brand.setPixmap(QPixmap(str(logo)).scaledToHeight(55,Qt.TransformationMode.SmoothTransformation))
-        head.addWidget(brand); head.addStretch(); head.addWidget(QLabel('WAREHOUSE STUDIO'))
-        nav=QHBoxLayout(); layout.addLayout(nav)
-        self.pages=QStackedWidget()
-        self.button(nav,'Cartographie',lambda:self.pages.setCurrentIndex(0))
-        self.button(nav,'Stock',lambda:self.pages.setCurrentIndex(1))
-        nav.addStretch(); self.button(nav,'Importer Excel',self.import_excel)
-        self.button(nav,'Charger demo',self.demo)
-        self.search=QLineEdit(); self.search.setPlaceholderText('Reference, description, couleur...'); layout.addWidget(self.search)
-        self.results=QListWidget(); self.results.setMaximumHeight(150); self.results.hide(); layout.addWidget(self.results)
-        layout.addWidget(self.pages,1)
-        page=QWidget(); main=QHBoxLayout(page); self.pages.addWidget(page)
-        center=QVBoxLayout(); main.addLayout(center,4)
-        tools=QHBoxLayout(); center.addLayout(tools)
-        self.views=QStackedWidget(); center.addWidget(self.views,1)
-        for i,title in enumerate(('Plan 2D','Vue 3D','Photo')):
-            self.button(tools,title,lambda i=i:self.views.setCurrentIndex(i))
-        self.button(tools,'Vue generale',self.reset_camera)
-        scroll=QScrollArea(); scroll.setWidgetResizable(True); content=QWidget(); grid=QGridLayout(content); scroll.setWidget(content); self.views.addWidget(scroll)
-        for j,rack in enumerate(sorted({c.split('-')[0] for c in LOC})):
-            group=QGroupBox(rack); g=QGridLayout(group); grid.addWidget(group,j//2,j%2)
-            for k,code in enumerate(c for c in LOC if c.startswith(rack+'-')):
-                b=self.button(g,code[len(rack)+1:],lambda c=code:self.pick(c),k//4,k%4); self.cells[code]=b
-        self.plot=QtInteractor(self); self.views.addWidget(self.plot.interactor); self.plot.set_background('#18232e')
-        self.plot.add_mesh(pv.Plane(center=(8,5,0),i_size=24,j_size=18),color='#304050',pickable=False)
-        for code,(pos,size) in LOC.items():
-            self.actors[code]=self.plot.add_mesh(pv.Cube(center=pos,x_length=size[0],y_length=size[1],z_length=size[2]),color='#627b90',show_edges=True,edge_color='#34485a',pickable=False)
-        for rack in sorted({c.split('-')[0] for c in LOC}):
-            pts=[v[0] for c,v in LOC.items() if c.startswith(rack+'-')]; xs,ys,zs=zip(*pts); h=max(zs)+.6
-            for x in (min(xs)-.6,max(xs)+.6):
-                for y in (min(ys)-.55,max(ys)+.55):
-                    self.plot.add_mesh(pv.Cube(center=(x,y,h/2),x_length=.09,y_length=.09,z_length=h),color='#a1afbc',pickable=False)
-            self.plot.add_point_labels([[(min(xs)+max(xs))/2,(min(ys)+max(ys))/2,h+.2]],[rack],show_points=False,shape=None,text_color='white',font_size=16)
-        self.plot.add_axes(); self.views.setCurrentIndex(1); self.reset_camera()
-        photo=QWidget(); pl=QVBoxLayout(photo); self.photo=QLabel('Photo du rayonnage'); self.photo.setAlignment(Qt.AlignmentFlag.AlignCenter); pl.addWidget(self.photo,1); self.button(pl,'Charger photo',self.load_photo); self.views.addWidget(photo)
-        panel=QFrame(); panel.setObjectName('panel'); panel.setMinimumWidth(280); panel.setMaximumWidth(350); details=QVBoxLayout(panel); main.addWidget(panel,1)
-        details.addWidget(QLabel('FICHE ARTICLE')); self.detail=QLabel('Selectionnez une reference'); self.detail.setWordWrap(True); self.detail.setTextFormat(Qt.TextFormat.PlainText); self.detail.setStyleSheet('font-size:17px;'); details.addWidget(self.detail)
-        self.addresses=QListWidget(); details.addWidget(self.addresses,1); self.button(details,'Centrer emplacement',self.focus)
-        stock=QWidget(); sl=QVBoxLayout(stock); self.table=QTableWidget(0,5); self.table.setHorizontalHeaderLabels(['REF','DESCRIPTION','COLOR','QTE','EMPLACEMENT']); self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch); self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers); sl.addWidget(self.table); self.pages.addWidget(stock)
-        self.search.textChanged.connect(self.find); self.results.itemClicked.connect(lambda item:self.select(*item.data(Qt.ItemDataRole.UserRole))); self.addresses.itemClicked.connect(lambda item:self.select(*item.data(Qt.ItemDataRole.UserRole))); self.table.cellDoubleClicked.connect(lambda r,c:self.select(self.records[r][0],self.records[r][4])); self.refresh()
-    def button(self,layout,title,fn,*position):
-        b=QPushButton(title); b.clicked.connect(lambda checked=False:fn()); layout.addWidget(b,*position); return b
-    def refresh(self):
-        self.records=self.db.execute('SELECT * FROM stock ORDER BY reference,location').fetchall(); self.table.setRowCount(len(self.records))
-        for i,row in enumerate(self.records):
-            for j,v in enumerate(row): self.table.setItem(i,j,QTableWidgetItem('' if v is None else str(v)))
-        self.statusBar().showMessage(f'{len(LOC)} emplacements indicatifs | {len(self.records)} lignes stock')
-        self.find(self.search.text())
-    def find(self,text):
-        q=norm(text); self.results.clear(); self.results.setVisible(bool(q))
-        if not q:return
-        matches={}
-        for ref,desc,color,qty,loc in self.records:
-            key=norm(ref); score=100 if q==key else 95 if q in key else fuzz.ratio(q,key) if len(q)>=3 else 0
-            if q in norm(desc) or q in norm(color):score=max(score,85)
-            if score>=65:matches[ref]=max(score,matches.get(ref,0))
-        for ref,score in sorted(matches.items(),key=lambda x:(-x[1],x[0]))[:20]:
-            item=QListWidgetItem(f'{ref}  |  Similarite {score:.0f}%'); item.setData(Qt.ItemDataRole.UserRole,(ref,None)); self.results.addItem(item)
-    def select(self,ref,loc=None):
-        rows=[r for r in self.records if r[0]==ref]
-        if not rows:return
-        row=next((r for r in rows if r[4]==loc),rows[0]); self.active=row[4]; self.selected={r[4] for r in rows}; self.addresses.clear()
-        for r in rows:
-            item=QListWidgetItem(r[4] or 'Sans emplacement'); item.setData(Qt.ItemDataRole.UserRole,(ref,r[4])); self.addresses.addItem(item)
-        self.detail.setText(f'{ref}\n\nDescription : {row[1] or "Non renseignee"}\nCouleur : {row[2] or "Non renseignee"}\nQuantite : {row[3] if row[3] is not None else "Inconnue"}\n\nEmplacement : {row[4] or "Non attribue"}')
-        self.results.hide(); self.pages.setCurrentIndex(0); self.highlight(); self.focus()
-    def highlight(self):
-        for c,a in self.actors.items():a.prop.color='#38e6a0' if c in self.selected else '#627b90'
-        for c,b in self.cells.items():b.setStyleSheet('background:#167c58;' if c in self.selected else '')
-        self.plot.render()
-    def pick(self,code):
-        rows=[r for r in self.records if r[4]==code]
-        if len(rows)==1:self.select(rows[0][0],code)
+def main():
+    st.set_page_config(page_title='DEM CONSTRUCT | Stock Studio',layout='wide')
+    st.markdown('''<style>[data-testid="stSidebar"]{background:#142832;}[data-testid="stSidebar"] *{color:#edf5f4!important}.stApp{background:#f2f5f4;color:#18313c}[data-testid="stMetric"]{background:white;border:1px solid #dce5e2;border-radius:12px;padding:15px} .block-container{padding-top:2rem} h1,h2,h3{color:#18313c}</style>''',unsafe_allow_html=True)
+    if 'stock' not in st.session_state:
+        p=ROOT/'DEM_Stock_Modele_a_completer.xlsx'
+        try: st.session_state.stock=read_stock(p) if p.exists() else blank()
+        except Exception as e: st.session_state.stock=blank();st.warning(str(e))
+    with st.sidebar:
+        if (ROOT/'logo.png').exists(): st.image(str(ROOT/'logo.png'))
+        else: st.title('DEM CONSTRUCT / ALLUCO')
+        st.caption('S T O C K   S T U D I O')
+        page=st.radio('Votre magasin',['Cartographie','Stock'])
+        st.divider();st.write('Joints · A1–A3 · 48');st.write('Cadron · A4–A7 · 64');st.write('Profilés aluminium · B1–B3 · 180')
+        up=st.file_uploader('Importer Excel',type=['xlsx'])
+        if st.button('Valider import',disabled=up is None):
+            try: st.session_state.stock=read_stock(io.BytesIO(up.getvalue()));st.success('Import terminé')
+            except Exception as e: st.error(str(e))
+        buf=io.BytesIO();st.session_state.stock.to_excel(buf,index=False,engine='openpyxl');st.download_button('Sauvegarder Excel',buf.getvalue(),'stock.xlsx')
+    df=st.session_state.stock
+    if page=='Stock':
+        st.title('Stock');st.caption('Modifiez les informations puis sauvegardez le fichier Excel.')
+        edited=st.data_editor(df,key='editor',disabled=['Adresse','Famille'],hide_index=True,use_container_width=True)
+        if st.button('Enregistrer les modifications'):
+            edited['Référence']=edited['Référence'].fillna('').astype(str);st.session_state.stock=edited;st.success('Modifications enregistrées dans la session. Téléchargez la sauvegarde.');st.rerun()
+        return
+    st.title('Cartographie du magasin');st.caption('Recherchez une référence. Son emplacement s’éclaire et ses informations apparaissent.')
+    q=st.text_input('Recherche intelligente',placeholder='Ex. n5231')
+    refs=suggestions(df,q); ref=st.selectbox('Références proposées',refs,index=None,placeholder='Choisir la référence') if refs else None
+    if q and not refs: st.info('Aucune référence proche trouvée.')
+    found=df[df['Référence']==ref] if ref else df.iloc[:0]; selected=set(found.Adresse)
+    occupied=set(df.loc[df['Référence']!='','Adresse']); empty=set(df.loc[df.Statut.str.upper()=='VIDE','Adresse'])-occupied
+    for c,(label,value) in zip(st.columns(4),[('Emplacements',292),('Avec références',len(occupied)),('À renseigner',292-len(occupied)-len(empty)),('Marqués VIDE',len(empty))]): c.metric(label,value)
+    left,right=st.columns([3,1]);
+    with left:
+        view=st.radio('Visualisation',['Vue 2D','Plan 3D','Vue réelle'],index=1,horizontal=True)
+        if view=='Vue 2D': st.plotly_chart(plan(selected),use_container_width=True)
+        elif view=='Plan 3D': st.plotly_chart(scene(selected,df),use_container_width=True)
         else:
-            self.active=code; self.selected={code}; self.highlight(); self.detail.setText(code+'\n'+('Aucun article' if not rows else 'Articles dans ce casier')); self.addresses.clear()
-            for r in rows:
-                item=QListWidgetItem(r[0]); item.setData(Qt.ItemDataRole.UserRole,(r[0],code)); self.addresses.addItem(item)
-    def focus(self):
-        if self.active in LOC:
-            x,y,z=LOC[self.active][0]; self.plot.camera_position=[(x+5,y-7,z+4),(x,y,z),(0,0,1)]; self.plot.render()
-    def reset_camera(self):
-        self.plot.view_isometric(); self.plot.reset_camera(); self.plot.render()
-    def load_photo(self):
-        path,_=QFileDialog.getOpenFileName(self,'Photo','','Images (*.png *.jpg *.jpeg)')
-        if path:self.photo.setPixmap(QPixmap(path).scaled(850,600,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
-    def import_excel(self):
-        path,_=QFileDialog.getOpenFileName(self,'Importer Excel','','Excel (*.xlsx)')
-        if not path:return
-        try:
-            book=load_workbook(path,read_only=True,data_only=True)
-            try:
-                sheet=next((book[n] for n in ('SAISIE_STOCK','STOCK') if n in book.sheetnames),book.active); it=sheet.values; headers={norm(v):i for i,v in enumerate(next(it)) if v is not None}
-                def get(row,*names):
-                    return next((row[headers[n]] for n in names if n in headers),None)
-                if not {'REF','REFERENCE'} & headers.keys():raise ValueError('Colonne REF manquante')
-                data=[]; seen=set()
-                for i,row in enumerate(it,2):
-                    ref=str(get(row,'REF','REFERENCE') or '').strip().upper()
-                    if not ref:continue
-                    loc=str(get(row,'EMPLACEMENT','LOCATION','ADRESSE') or '').strip().upper()
-                    if loc and loc not in LOC:raise ValueError(f'Ligne {i}: emplacement inconnu {loc}')
-                    q=get(row,'QTE','QUANTITE','QUANTITY'); q=None if q in (None,'') else float(str(q).replace(',','.'))
-                    if q is not None and (not math.isfinite(q) or q<0):raise ValueError(f'Ligne {i}: quantite invalide')
-                    if (ref,loc) in seen:raise ValueError(f'Ligne {i}: doublon {ref} / {loc}')
-                    seen.add((ref,loc)); data.append((ref,str(get(row,'DESCRIPTION','DESIGNATION') or ''),str(get(row,'COLOR','COULEUR') or ''),q,loc))
-            finally:book.close()
-            if QMessageBox.question(self,'Confirmer import',f'{len(data)} lignes. Les references/emplacements existants seront actualises. Continuer ?')!=QMessageBox.StandardButton.Yes:return
-            with self.db:self.db.executemany('INSERT OR REPLACE INTO stock VALUES (?,?,?,?,?)',data)
-            self.refresh()
-        except Exception as e:QMessageBox.warning(self,'Erreur import',str(e))
-    def demo(self):
-        if QMessageBox.question(self,'Demo','Ajouter trois lignes fictives identifiees DEMO ?')!=QMessageBox.StandardButton.Yes:return
-        with self.db:self.db.executemany('INSERT OR IGNORE INTO stock VALUES (?,?,?,?,?)',[('DEMO-N5231','Joint fictif','Noir',120,'A1-N01-AG'),('DEMO-N256','Accessoire fictif','Gris',50,'A4-N02-AD'),('DEMO-ALU01','Profile fictif','Argent',20,'B1-T01-N01-G')])
-        self.refresh()
-    def closeEvent(self,event):
-        self.plot.close(); self.db.close(); super().closeEvent(event)
-
-if __name__=='__main__':
-    app=QApplication(sys.argv); app.setStyle('Fusion'); app.setStyleSheet(STYLE); window=Warehouse(); window.show(); sys.exit(app.exec())
+            photo=st.file_uploader('Photo réelle du rayonnage',type=['png','jpg','jpeg','webp']);
+            if photo: st.image(photo,use_container_width=True)
+            else: st.info('Ajoutez une photo du rayonnage.')
+        st.caption('Géométrie indicative, non à l’échelle. Les objets ne représentent pas les quantités.')
+    with right:
+        st.subheader('Fiche de recherche')
+        if ref:
+            st.header(ref); address=st.selectbox('Où le trouver',sorted(selected)); rows=found[found.Adresse==address]
+            for _,row in rows.iterrows():
+                for k in ['Description','Couleur','Quantité','Famille','Adresse']:
+                    val=row[k];st.write(f'**{k}** : '+('À renseigner' if pd.isna(val) or val=='' else str(val)))
+        else: st.info('Sélectionnez une référence pour afficher sa fiche.')
+    st.caption('Données de session : exportez Excel avant de fermer. Aucun stockage cloud permanent configuré.')
+if __name__=='__main__': main()
